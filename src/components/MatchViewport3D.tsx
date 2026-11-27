@@ -951,9 +951,14 @@ export const MatchViewport3D: React.FC<MatchViewport3DProps> = ({
         inMatchFloating={true}
       />
 
-      {/* LIVE COMMENTARY, SET-PIECE (THROW-IN / CORNER / FREE KICK / OFFSIDE) & SKILL BANNER */}
-      {!isLoading && (hud.commentaryBanner || hud.activeSkillBanner || hud.setPieceLabel) && (
+      {/* LIVE COMMENTARY, SET-PIECE (THROW-IN / CORNER / FREE KICK / OFFSIDE), GK RESTART & SKILL BANNER */}
+      {!isLoading && (hud.commentaryBanner || hud.activeSkillBanner || hud.setPieceLabel || (!hud.isCelebrating && hud.postGoalStage)) && (
         <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 pointer-events-none flex flex-col items-center gap-2 max-w-xl w-full px-4">
+          {!hud.isCelebrating && hud.postGoalStage && (
+            <div className="px-5 py-1.5 bg-[#070A0E]/92 border border-[#38BDF8]/50 text-[#E0F2FE] font-display font-bold text-xs sm:text-sm rounded-lg shadow-xl tracking-wider text-center">
+              {hud.postGoalStage}
+            </div>
+          )}
           {hud.setPieceLabel && (
             <div className="px-5 py-2 bg-[#10B981] text-[#070A0E] font-display font-bold text-xs sm:text-sm rounded-lg shadow-2xl tracking-wider text-center border border-white/30">
               {hud.setPieceLabel}

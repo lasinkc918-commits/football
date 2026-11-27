@@ -327,6 +327,108 @@ class SoundEngineService {
     source.start(now);
   }
 
+  public playGloveCatch() {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const gainLevel = this.settings.masterVolume * this.settings.sfxVolume * 0.52;
+
+    // Soft padded leather thump of goalkeeper gloves gripping the football
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(165, now);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.085);
+
+    gain.gain.setValueAtTime(gainLevel, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.1);
+  }
+
+  public playGloveThrow() {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const gainLevel = this.settings.masterVolume * this.settings.sfxVolume * 0.42;
+
+    // Subtle arm swoosh + ball release
+    const bufferSize = Math.floor(ctx.sampleRate * 0.16);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.sin((i / bufferSize) * Math.PI);
+    }
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(480, now);
+    filter.frequency.exponentialRampToValueAtTime(1200, now + 0.14);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(gainLevel * 0.55, now + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start(now);
+
+    const osc = ctx.createOscillator();
+    const tGain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(125, now + 0.04);
+    osc.frequency.exponentialRampToValueAtTime(46, now + 0.13);
+    tGain.gain.setValueAtTime(gainLevel * 0.6, now + 0.04);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+    osc.connect(tGain);
+    tGain.connect(ctx.destination);
+    osc.start(now + 0.04);
+    osc.stop(now + 0.15);
+  }
+
+  public playCrowdApplause() {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const duration = 1.6;
+    const bufferSize = Math.floor(ctx.sampleRate * duration);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      const t = i / ctx.sampleRate;
+      const pulse = 0.65 + 0.35 * Math.sin(t * 24);
+      data[i] = (Math.random() * 2 - 1) * pulse * 0.55;
+    }
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1350, now);
+    filter.Q.value = 0.9;
+
+    const gain = ctx.createGain();
+    const peak = this.settings.masterVolume * this.settings.crowdVolume * 0.24;
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.22);
+    gain.gain.setValueAtTime(peak * 0.85, now + 0.95);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+    source.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    source.start(now);
+  }
+
   public playUIClick() {
     const ctx = this.getContext();
     if (!ctx) return;

@@ -46,6 +46,8 @@ export interface ArticulatedPlayer3D {
   rightArm: THREE.Group;
   leftForearm: THREE.Group;
   rightForearm: THREE.Group;
+  leftHand: THREE.Mesh;
+  rightHand: THREE.Mesh;
   leftLeg: THREE.Group;
   rightLeg: THREE.Group;
   leftKnee: THREE.Group;
@@ -1060,7 +1062,7 @@ export function createArticulatedPlayer3D(
     handMesh.position.y = -0.3;
     forearmGroup.add(handMesh);
 
-    return { armGroup, forearmGroup };
+    return { armGroup, forearmGroup, handMesh };
   };
 
   const leftArmBuilt = buildRealisticArm(-0.31);
@@ -1218,6 +1220,8 @@ export function createArticulatedPlayer3D(
     rightArm: rightArmBuilt.armGroup,
     leftForearm: leftArmBuilt.forearmGroup,
     rightForearm: rightArmBuilt.forearmGroup,
+    leftHand: leftArmBuilt.handMesh,
+    rightHand: rightArmBuilt.handMesh,
     leftLeg: leftLegBuilt.hipGroup,
     rightLeg: rightLegBuilt.hipGroup,
     leftKnee: leftLegBuilt.kneeGroup,

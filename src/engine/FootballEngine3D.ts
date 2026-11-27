@@ -31,12 +31,39 @@ import {
 } from './FriendRoomService';
 import {
   buildStadiumScene,
+  GOAL_DEPTH,
   GOAL_HEIGHT,
   GOAL_WIDTH,
   PITCH_DEPTH,
   PITCH_WIDTH,
   StadiumSceneObjects,
 } from './StadiumBuilder3D';
+
+// Pre-allocated math helpers for zero-GC per-frame 3D kinematics & crowd updates
+const _tmpVecA = new THREE.Vector3();
+const _tmpVecB = new THREE.Vector3();
+const _tmpVecC = new THREE.Vector3();
+const _tmpDummy = new THREE.Object3D();
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(0.0001, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function lerpAngleShortest(current: number, target: number, alpha: number): number {
+  let diff = ((target - current + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return current + diff * alpha;
+}
+
+type PostGoalPhase =
+  | 'inactive'
+  | 'celebrate_and_approach'
+  | 'bend_and_pickup'
+  | 'carry_to_center'
+  | 'throw_to_teammate'
+  | 'ball_in_flight'
+  | 'teammate_restart';
 
 export type CameraMode =
   | 'Broadcast'
@@ -166,6 +193,8 @@ export interface MatchHUDState {
   activeInjuryNotice?: { player: string; isSevere: boolean };
   smartAITactic?: string;
   freeKickCurve?: { x: number; z: number };
+  postGoalStage?: string;
+  postGoalGKName?: string;
 }
 
 interface ReplayFrame {
@@ -219,6 +248,7 @@ export class FootballEngine3D {
   private config: EngineConfig;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
+  private currentCamLookAt = new THREE.Vector3(0, 0.5, 0);
   private renderer: THREE.WebGLRenderer;
   private stadiumObjs: StadiumSceneObjects;
   private players: ArticulatedPlayer3D[] = [];
@@ -321,6 +351,22 @@ export class FootballEngine3D {
   private commentaryTimer = 4.5;
   private celebrationGlobalTimer = 0;
   private celebrationScorerName = '';
+
+  // Realistic Goalkeeper Touch System (Post-Goal Ball Retrieval, Walk to Center & Restart Pass)
+  private postGoalPhase: PostGoalPhase = 'inactive';
+  private postGoalTimer = 0;
+  private postGoalScoringTeam: 'home' | 'away' = 'home';
+  private postGoalConcedingTeam: 'home' | 'away' = 'away';
+  private postGoalGK: ArticulatedPlayer3D | null = null;
+  private postGoalTeammate: ArticulatedPlayer3D | null = null;
+  private postGoalScorer: ArticulatedPlayer3D | null = null;
+  private postGoalFirstTouchDone = false;
+  private postGoalBallInHands = false;
+  private postGoalThrowReleased = false;
+  private postGoalStageLabel = '';
+  private postGoalWhistleBlown = false;
+  private crowdExcitement = 0.15;
+  private crowdWaveTime = 0;
 
   private replayBuffer: ReplayFrame[] = [];
   private isReplaying = false;
@@ -896,7 +942,13 @@ export class FootballEngine3D {
     this.isReplaying = false;
     if (this.celebrationGlobalTimer > 0) {
       this.celebrationGlobalTimer = 0;
-      this.setupModePositions();
+      if (this.postGoalScorer) {
+        this.postGoalScorer.celebrationTimer = 0;
+      }
+      // Never teleport the goalkeeper: if the GK touch sequence is active, let the GK smoothly finish collecting & restarting!
+      if (this.postGoalPhase === 'inactive') {
+        this.setupModePositions();
+      }
     }
   }
 
@@ -983,7 +1035,7 @@ export class FootballEngine3D {
   };
 
   private handleMouseDown = (e: MouseEvent) => {
-    if (this.isReplaying || this.isMatchOver) return;
+    if (this.isReplaying || this.isMatchOver || this.postGoalPhase !== 'inactive') return;
     if (this.manualGKActive) {
       this.performGoalkeeperDive();
       return;
@@ -1028,6 +1080,15 @@ export class FootballEngine3D {
     if (this.isReplaying) {
       if (e.code === 'Space' || e.code === 'Escape') {
         this.skipReplay();
+      }
+      return;
+    }
+
+    if (this.postGoalPhase !== 'inactive') {
+      if (e.code === 'Space' || e.code === 'Escape') {
+        if (this.celebrationGlobalTimer > 0) {
+          this.celebrationGlobalTimer = 0;
+        }
       }
       return;
     }
@@ -2348,7 +2409,7 @@ export class FootballEngine3D {
   }
 
   private triggerGoal(scoringTeam: 'home' | 'away') {
-    if (this.celebrationGlobalTimer > 0) return;
+    if (this.celebrationGlobalTimer > 0 || this.postGoalPhase !== 'inactive') return;
 
     if (scoringTeam === 'home') {
       this.homeScore++;
@@ -2359,11 +2420,13 @@ export class FootballEngine3D {
 
     SoundEngine.playGoalRoar();
     SoundEngine.playWhistle('kickoff');
+    this.crowdExcitement = 1.0;
 
     const scorer =
       this.players
-        .filter((p) => p.teamSide === scoringTeam)
+        .filter((p) => p.teamSide === scoringTeam && p.role !== 'GK')
         .sort((a, b) => Math.hypot(a.x - this.ballPos.x, a.z - this.ballPos.z) - Math.hypot(b.x - this.ballPos.x, b.z - this.ballPos.z))[0] ||
+      this.players.find((p) => p.teamSide === scoringTeam) ||
       this.players[0];
 
     const sig = scorer.signatureCelebration || getPlayerSignatureCelebration(scorer.data);
@@ -2372,11 +2435,80 @@ export class FootballEngine3D {
 
     this.celebrationScorerName = `${scorer.data.name} (${matchMin}') · ${sig.callout}`;
     this.activeSkillBanner = `🔥 ${sig.name.toUpperCase()}`;
-    this.skillBannerTimer = 3.8;
-    this.celebrationGlobalTimer = 3.8;
-    scorer.celebrationTimer = 3.8;
+    this.skillBannerTimer = 2.6;
+    this.celebrationGlobalTimer = 2.4;
+    scorer.celebrationTimer = 2.6;
 
-    this.setCommentary(`GOAL! ${scorer.data.name.toUpperCase()} SCORES! ${sig.callout}`, 4.5);
+    // Clear active possession & set pieces so no random player can touch the ball
+    this.ballOwner = null;
+    this.passTargetPlayer = null;
+    this.passAssistTimer = 0;
+    this.activeSetPiece = 'none';
+    this.setPieceLabel = '';
+    this.chargingAction = 'none';
+    this.chargeLevel = 0;
+
+    // Let the ball physically settle inside the goal net box
+    const goalSign = scoringTeam === 'home' ? 1 : -1;
+    const halfW = PITCH_WIDTH / 2;
+    this.ballPos.x = goalSign * Math.max(halfW + 0.65, Math.min(halfW + GOAL_DEPTH - 0.55, Math.abs(this.ballPos.x) + 0.55));
+    this.ballPos.z = THREE.MathUtils.clamp(this.ballPos.z, -(GOAL_WIDTH / 2 - 0.6), GOAL_WIDTH / 2 - 0.6);
+    this.ballVel.set(goalSign * 3.2, Math.max(0.4, Math.min(2.2, Math.abs(this.ballVel.y) * 0.25)), this.ballVel.z * 0.22);
+    this.ballSpinZ = 0;
+
+    // Identify conceding team's goalkeeper (MUST be the FIRST player to touch the ball after the goal!)
+    const concedingTeam: 'home' | 'away' = scoringTeam === 'home' ? 'away' : 'home';
+    const concedingGK =
+      this.players.find((p) => p.teamSide === concedingTeam && p.role === 'GK') || null;
+
+    // Select conceding team's center teammate to receive the goalkeeper's restart throw/pass
+    const concedingOutfield = this.players.filter(
+      (p) => p.teamSide === concedingTeam && p.role !== 'GK'
+    );
+    const preferredRoles: PositionCode[] = ['ST', 'CF', 'CAM', 'CM', 'CDM'];
+    let restartTeammate: ArticulatedPlayer3D | null = null;
+    for (const r of preferredRoles) {
+      const found = concedingOutfield.find((p) => p.role === r);
+      if (found) {
+        restartTeammate = found;
+        break;
+      }
+    }
+    if (!restartTeammate && concedingOutfield.length > 0) {
+      restartTeammate = concedingOutfield.sort(
+        (a, b) => Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z)
+      )[0];
+    }
+
+    // Set emotional states for realistic celebration & conceding reactions
+    this.players.forEach((pl) => {
+      if (pl.teamSide === scoringTeam) {
+        pl.emotion = 'celebrating';
+      } else {
+        pl.emotion = 'frustrated';
+      }
+    });
+
+    // Initialize Realistic Goalkeeper Touch System sequence (ZERO teleportation!)
+    this.postGoalPhase = concedingGK ? 'celebrate_and_approach' : 'inactive';
+    this.postGoalTimer = 0;
+    this.postGoalScoringTeam = scoringTeam;
+    this.postGoalConcedingTeam = concedingTeam;
+    this.postGoalGK = concedingGK;
+    this.postGoalTeammate = restartTeammate;
+    this.postGoalScorer = scorer;
+    this.postGoalFirstTouchDone = false;
+    this.postGoalBallInHands = false;
+    this.postGoalThrowReleased = false;
+    this.postGoalWhistleBlown = false;
+    this.postGoalStageLabel = concedingGK
+      ? `🧤 ${concedingGK.data.name.toUpperCase()} HEADING TO NET TO COLLECT BALL`
+      : '';
+
+    const scoringTeamName =
+      scoringTeam === 'home' ? this.config.homeTeam.name : this.config.awayTeam.name;
+    Commentary.triggerGoal(scorer.data.name, scoringTeamName, matchMin >= 80);
+    this.setCommentary(`GOAL! ${scorer.data.name.toUpperCase()} SCORES! ${sig.callout}`, 3.8);
 
     // Launch 3D Goal Confetti & Fireworks
     const goalX = scoringTeam === 'home' ? PITCH_WIDTH / 2 : -PITCH_WIDTH / 2;
@@ -2395,11 +2527,460 @@ export class FootballEngine3D {
     posAttr.needsUpdate = true;
 
     this.netRippleSide = scoringTeam === 'home' ? 'right' : 'left';
-    this.netRippleTimer = 1.2;
+    this.netRippleTimer = 1.4;
 
     if (this.isOnlineHost()) {
       this.broadcastAuthoritativeState(scoringTeam === 'home' ? 'goal_home' : 'goal_away');
     }
+  }
+
+  private movePlayerSmoothlyPostGoal(
+    p: ArticulatedPlayer3D,
+    targetX: number,
+    targetZ: number,
+    maxSpeed: number,
+    dt: number,
+    allowInsideGoal = false,
+    faceOverrideAngle?: number
+  ): number {
+    const dx = targetX - p.x;
+    const dz = targetZ - p.z;
+    const dist = Math.hypot(dx, dz);
+    const velAlpha = 1 - Math.exp(-8.5 * dt);
+    const rotAlpha = 1 - Math.exp(-7.5 * dt);
+
+    if (dist > 0.14) {
+      const desiredSpeed = Math.min(maxSpeed, dist * 3.1);
+      const desiredVx = (dx / dist) * desiredSpeed;
+      const desiredVz = (dz / dist) * desiredSpeed;
+      p.vx = THREE.MathUtils.lerp(p.vx, desiredVx, velAlpha);
+      p.vz = THREE.MathUtils.lerp(p.vz, desiredVz, velAlpha);
+      const moveAngle = Math.atan2(dx, dz);
+      p.facingAngle = lerpAngleShortest(p.facingAngle, faceOverrideAngle ?? moveAngle, rotAlpha);
+    } else {
+      p.vx = THREE.MathUtils.lerp(p.vx, 0, velAlpha);
+      p.vz = THREE.MathUtils.lerp(p.vz, 0, velAlpha);
+      if (faceOverrideAngle !== undefined) {
+        p.facingAngle = lerpAngleShortest(p.facingAngle, faceOverrideAngle, rotAlpha);
+      }
+    }
+
+    const maxX = allowInsideGoal ? PITCH_WIDTH / 2 + GOAL_DEPTH - 0.35 : PITCH_WIDTH / 2 - 0.5;
+    p.x = THREE.MathUtils.clamp(p.x + p.vx * dt, -maxX, maxX);
+    p.z = THREE.MathUtils.clamp(p.z + p.vz * dt, -PITCH_DEPTH / 2 + 0.5, PITCH_DEPTH / 2 - 0.5);
+    return dist;
+  }
+
+  private getPostGoalThrowTarget(): { x: number; z: number } {
+    if (this.postGoalTeammate) {
+      return { x: this.postGoalTeammate.x, z: this.postGoalTeammate.z };
+    }
+    const mode = this.config.mode;
+    if (mode === 'penalty_shootout' || (mode === 'practice' && this.practiceDrill === 'Penalties')) {
+      return { x: PITCH_WIDTH / 2 - 11, z: 0 };
+    }
+    if (mode === 'free_kick' || (mode === 'practice' && this.practiceDrill === 'Free Kicks')) {
+      return { x: PITCH_WIDTH / 2 - 24, z: 0 };
+    }
+    if (mode === 'gk_challenge' || (mode === 'practice' && this.practiceDrill === 'Goalkeeper Saves')) {
+      return { x: -PITCH_WIDTH / 2 + 19, z: 0 };
+    }
+    return { x: 0, z: 0 };
+  }
+
+  private updatePostGoalGKSequence(dt: number) {
+    const gk = this.postGoalGK;
+    if (!gk) {
+      this.finishPostGoalRestart();
+      return;
+    }
+
+    this.postGoalTimer += dt;
+    const goalSign = this.postGoalScoringTeam === 'home' ? 1 : -1; // +1 right goal (Away GK), -1 left goal (Home GK)
+    const halfW = PITCH_WIDTH / 2;
+    const mode = this.config.mode;
+    const isSoloDrill =
+      mode === 'penalty_shootout' ||
+      mode === 'free_kick' ||
+      mode === 'gk_challenge' ||
+      mode === 'skill_challenge' ||
+      (mode === 'practice' && this.practiceDrill !== 'Free Play');
+
+    // 1. Advance Conceding Goalkeeper State Machine (Strictly smooth movement, NEVER teleports!)
+    if (this.postGoalPhase === 'celebrate_and_approach') {
+      if (gk.diveTimer > 0) {
+        gk.vx *= Math.pow(0.08, dt);
+        gk.vz *= Math.pow(0.08, dt);
+        gk.x += gk.vx * dt;
+        gk.z += gk.vz * dt;
+      } else {
+        // Approach from the pitch side directly in front of the ball inside the goal net
+        const approachX = THREE.MathUtils.clamp(
+          this.ballPos.x - goalSign * 0.56,
+          -(halfW + GOAL_DEPTH - 0.45),
+          halfW + GOAL_DEPTH - 0.45
+        );
+        const approachZ = THREE.MathUtils.clamp(
+          this.ballPos.z,
+          -(GOAL_WIDTH / 2 - 0.55),
+          GOAL_WIDTH / 2 - 0.55
+        );
+        const distToApproach = this.movePlayerSmoothlyPostGoal(
+          gk,
+          approachX,
+          approachZ,
+          5.6,
+          dt,
+          true
+        );
+        const ballSpeed = Math.hypot(this.ballVel.x, this.ballVel.z);
+        if (
+          (distToApproach < 0.42 && ballSpeed < 2.2 && this.postGoalTimer >= 0.7) ||
+          this.postGoalTimer > 4.2
+        ) {
+          this.postGoalPhase = 'bend_and_pickup';
+          this.postGoalTimer = 0;
+          this.postGoalStageLabel = `🧤 ${gk.data.name.toUpperCase()} COLLECTING BALL FROM NET`;
+          // Smoothly clear celebration banner so the camera frames the GK's gloved pickup
+          if (this.celebrationGlobalTimer > 0.35) {
+            this.celebrationGlobalTimer = 0.35;
+          }
+        }
+      }
+    } else if (this.postGoalPhase === 'bend_and_pickup') {
+      const faceBall = Math.atan2(this.ballPos.x - gk.x, this.ballPos.z - gk.z);
+      this.movePlayerSmoothlyPostGoal(gk, gk.x, gk.z, 0, dt, true, faceBall);
+
+      const progress = Math.min(1, this.postGoalTimer / 1.05);
+      if (progress >= 0.44 && !this.postGoalFirstTouchDone) {
+        // FIRST TOUCH AFTER GOAL — Exclusively by the conceding team's goalkeeper!
+        this.postGoalFirstTouchDone = true;
+        this.postGoalBallInHands = true;
+        this.lastTouchTeam = this.postGoalConcedingTeam;
+        this.ballVel.set(0, 0, 0);
+        SoundEngine.playGloveCatch();
+        this.setCommentary(
+          `🧤 ${gk.data.name.toUpperCase()} COLLECTS THE BALL FROM INSIDE THE GOAL`,
+          3.2
+        );
+      }
+
+      if (this.postGoalTimer >= 1.05) {
+        this.postGoalPhase = 'carry_to_center';
+        this.postGoalTimer = 0;
+        this.postGoalStageLabel = `🧤 ${gk.data.name.toUpperCase()} WALKING TOWARD CENTER CIRCLE`;
+        this.setCommentary(
+          `🧤 ${gk.data.name.toUpperCase()} CARRIES THE BALL TOWARD THE CENTER OF THE GROUND`,
+          3.6
+        );
+      }
+    } else if (this.postGoalPhase === 'carry_to_center') {
+      // Walk smoothly out of the goal, past the penalty box, toward the center of the football pitch
+      const stopX = isSoloDrill ? goalSign * (halfW - 11.0) : goalSign * 17.5;
+      const stopZ = 0;
+      const distToStop = this.movePlayerSmoothlyPostGoal(gk, stopX, stopZ, 6.4, dt, true);
+
+      if (distToStop < 1.0 || this.postGoalTimer > 8.0) {
+        this.postGoalPhase = 'throw_to_teammate';
+        this.postGoalTimer = 0;
+        this.postGoalThrowReleased = false;
+        const mateLabel = this.postGoalTeammate
+          ? this.postGoalTeammate.data.name.toUpperCase()
+          : 'CENTER SPOT';
+        this.postGoalStageLabel = `🧤 ${gk.data.name.toUpperCase()} THROWING BALL TO ${mateLabel}`;
+      }
+    } else if (this.postGoalPhase === 'throw_to_teammate') {
+      const target = this.getPostGoalThrowTarget();
+      const faceTarget = Math.atan2(target.x - gk.x, target.z - gk.z);
+      this.movePlayerSmoothlyPostGoal(gk, gk.x, gk.z, 0, dt, true, faceTarget);
+
+      const progress = Math.min(1, this.postGoalTimer / 0.85);
+      if (progress >= 0.48 && !this.postGoalThrowReleased) {
+        this.postGoalThrowReleased = true;
+        this.postGoalBallInHands = false;
+
+        // Compute realistic 3D parabolic throw trajectory to teammate at center circle
+        const dx = target.x - this.ballPos.x;
+        const dz = target.z - this.ballPos.z;
+        const dist = Math.max(1.2, Math.hypot(dx, dz));
+        const flightTime = THREE.MathUtils.clamp(dist / 16.5, 0.72, 1.3);
+        const vx = dx / flightTime;
+        const vz = dz / flightTime;
+        const vy = (0.55 - this.ballPos.y + 0.5 * 19.6 * flightTime * flightTime) / flightTime;
+        this.ballVel.set(vx, vy, vz);
+        this.ballSpinZ = 0;
+
+        SoundEngine.playGloveThrow();
+        SoundEngine.playCrowdApplause();
+        this.crowdExcitement = Math.max(this.crowdExcitement, 0.65);
+
+        const mateLabel = this.postGoalTeammate
+          ? this.postGoalTeammate.data.name.toUpperCase()
+          : 'THE CENTER CIRCLE';
+        this.setCommentary(
+          `🧤 ${gk.data.name.toUpperCase()} THROWS THE BALL TO ${mateLabel} TO RESTART!`,
+          3.0
+        );
+      }
+
+      if (this.postGoalTimer >= 0.85) {
+        this.postGoalPhase = 'ball_in_flight';
+        this.postGoalTimer = 0;
+        const mateLabel = this.postGoalTeammate
+          ? this.postGoalTeammate.data.name.toUpperCase()
+          : 'RESTART SPOT';
+        this.postGoalStageLabel = `⚽ BALL ON WAY TO ${mateLabel}`;
+      }
+    } else if (this.postGoalPhase === 'ball_in_flight' || this.postGoalPhase === 'teammate_restart') {
+      // Goalkeeper smoothly jogs back to his goal line (never teleports!)
+      const facePitch = this.postGoalConcedingTeam === 'home' ? Math.PI / 2 : -Math.PI / 2;
+      const distHome = this.movePlayerSmoothlyPostGoal(gk, gk.baseX, 0, 7.2, dt, false);
+      if (distHome < 1.2) {
+        gk.facingAngle = lerpAngleShortest(gk.facingAngle, facePitch, 1 - Math.exp(-8 * dt));
+      }
+
+      if (this.postGoalPhase === 'ball_in_flight') {
+        const target = this.getPostGoalThrowTarget();
+        const distToTarget = Math.hypot(this.ballPos.x - target.x, this.ballPos.z - target.z);
+        if (
+          (distToTarget < 1.75 && this.ballPos.y < 2.25) ||
+          this.postGoalTimer > 2.35
+        ) {
+          SoundEngine.playPass();
+          this.ballVel.set(0, 0, 0);
+          this.ballPos.y = 0.36;
+          if (this.postGoalTeammate) {
+            this.ballOwner = this.postGoalTeammate;
+          }
+          this.postGoalPhase = 'teammate_restart';
+          this.postGoalTimer = 0;
+          this.postGoalWhistleBlown = false;
+          this.postGoalStageLabel = this.postGoalTeammate
+            ? `⚽ ${this.postGoalTeammate.data.name.toUpperCase()} SETTING UP KICK-OFF`
+            : '⚽ RESTARTING MATCH';
+          this.setCommentary(
+            this.postGoalTeammate
+              ? `⚽ ${this.postGoalTeammate.data.name.toUpperCase()} RECEIVES & PREPARES KICK-OFF!`
+              : '⚽ BALL READY · RESTARTING PLAY!',
+            2.2
+          );
+        }
+      } else if (this.postGoalPhase === 'teammate_restart') {
+        if (this.postGoalTimer >= 0.32 && !this.postGoalWhistleBlown) {
+          this.postGoalWhistleBlown = true;
+          SoundEngine.playWhistle('kickoff');
+          SoundEngine.playCrowdReaction('cheer');
+          this.crowdExcitement = 0.72;
+        }
+        if (this.postGoalTimer >= 0.78) {
+          this.finishPostGoalRestart();
+          return;
+        }
+      }
+    }
+
+    // 2. Smoothly Animate & Position All Other Players (Scorer, Celebrators, Waiting Center Teammate & Restart Positions — ZERO TELEPORT!)
+    let celebratingIdx = 0;
+    this.players.forEach((p, idx) => {
+      if (p.kickTimer > 0) p.kickTimer = Math.max(0, p.kickTimer - dt);
+      if (p.tackleTimer > 0) p.tackleTimer = Math.max(0, p.tackleTimer - dt);
+      if (p.skillTimer > 0) p.skillTimer = Math.max(0, p.skillTimer - dt);
+      if (p.rainbowTimer > 0) p.rainbowTimer = Math.max(0, p.rainbowTimer - dt);
+      if (p.bicycleTimer > 0) p.bicycleTimer = Math.max(0, p.bicycleTimer - dt);
+      if (p.diveTimer > 0) p.diveTimer = Math.max(0, p.diveTimer - dt);
+      if (p.celebrationTimer > 0) p.celebrationTimer = Math.max(0, p.celebrationTimer - dt);
+
+      const isControlled = idx === this.controlledIdx;
+      (p.indicatorRing.material as THREE.MeshBasicMaterial).opacity = isControlled ? 0.55 : 0.0;
+      (p.sprintHalo.material as THREE.MeshBasicMaterial).opacity = 0.0;
+      p.youSprite.visible = false;
+      p.carrierNameSprite.visible = false;
+
+      if (p === gk) {
+        this.animateArticulatedLimbs(p, dt);
+        return;
+      }
+
+      if (p === this.postGoalTeammate) {
+        if (this.postGoalPhase === 'ball_in_flight') {
+          const faceBall = Math.atan2(this.ballPos.x - p.x, this.ballPos.z - p.z);
+          this.movePlayerSmoothlyPostGoal(p, goalSign * 0.7, 0, 6.2, dt, false, faceBall);
+        } else if (this.postGoalPhase === 'teammate_restart') {
+          const attackFace = this.postGoalConcedingTeam === 'home' ? Math.PI / 2 : -Math.PI / 2;
+          this.movePlayerSmoothlyPostGoal(p, goalSign * 0.4, 0, 4.5, dt, false, attackFace);
+        } else {
+          // Jog smoothly to center circle & face the approaching goalkeeper
+          const faceGK = Math.atan2(gk.x - p.x, gk.z - p.z);
+          this.movePlayerSmoothlyPostGoal(p, goalSign * 0.85, 0, 7.6, dt, false, faceGK);
+        }
+        this.animateArticulatedLimbs(p, dt);
+        return;
+      }
+
+      if (p === this.postGoalScorer && p.celebrationTimer > 0) {
+        // Scorer performs signature goal celebration with smooth turf glide
+        p.x = THREE.MathUtils.clamp(p.x + p.vx * dt, -halfW + 1.0, halfW - 1.0);
+        p.z = THREE.MathUtils.clamp(p.z + p.vz * dt, -PITCH_DEPTH / 2 + 1.0, PITCH_DEPTH / 2 - 1.0);
+        p.vx *= Math.pow(0.18, dt);
+        p.vz *= Math.pow(0.18, dt);
+        this.animateArticulatedLimbs(p, dt);
+        return;
+      }
+
+      if (
+        p.teamSide === this.postGoalScoringTeam &&
+        this.celebrationGlobalTimer > 0 &&
+        this.postGoalScorer &&
+        p.role !== 'GK'
+      ) {
+        // Scoring teammates rush over in a celebratory arc around the scorer!
+        celebratingIdx++;
+        const arcAngle = (celebratingIdx * 0.95) - 2.0;
+        const hugX = THREE.MathUtils.clamp(
+          this.postGoalScorer.x + Math.cos(arcAngle) * 3.4,
+          -halfW + 1.5,
+          halfW - 1.5
+        );
+        const hugZ = THREE.MathUtils.clamp(
+          this.postGoalScorer.z + Math.sin(arcAngle) * 3.4,
+          -PITCH_DEPTH / 2 + 1.5,
+          PITCH_DEPTH / 2 - 1.5
+        );
+        this.movePlayerSmoothlyPostGoal(p, hugX, hugZ, 7.8, dt, false);
+        this.animateArticulatedLimbs(p, dt);
+        return;
+      }
+
+      // All other players jog smoothly back to their own half formation spots for kickoff
+      let targetX = p.baseX;
+      let targetZ = p.baseZ;
+      if (p.role !== 'GK') {
+        if (p.teamSide === 'home') {
+          targetX = Math.min(-3.5, p.baseX);
+        } else {
+          targetX = Math.max(3.5, p.baseX);
+        }
+      }
+      const faceCenter = Math.atan2(0 - p.x, 0 - p.z);
+      const distForm = this.movePlayerSmoothlyPostGoal(p, targetX, targetZ, 7.4, dt, false);
+      if (distForm < 1.2) {
+        p.facingAngle = lerpAngleShortest(p.facingAngle, faceCenter, 1 - Math.exp(-6 * dt));
+      }
+      this.animateArticulatedLimbs(p, dt);
+    });
+
+    // 3. Physically lock ball between the Goalkeeper's Gloved Hands while held!
+    if (this.postGoalBallInHands) {
+      gk.root.updateMatrixWorld(true);
+      gk.leftHand.getWorldPosition(_tmpVecA);
+      gk.rightHand.getWorldPosition(_tmpVecB);
+      const fwdX = Math.sin(gk.facingAngle);
+      const fwdZ = Math.cos(gk.facingAngle);
+
+      if (this.postGoalPhase === 'throw_to_teammate' && !this.postGoalThrowReleased) {
+        const w = smoothstep01(0.06, 0.4, this.postGoalTimer / 0.85);
+        _tmpVecC.copy(_tmpVecA).add(_tmpVecB).multiplyScalar(0.5);
+        _tmpVecC.lerp(_tmpVecB, w);
+        this.ballPos.set(
+          _tmpVecC.x + fwdX * 0.08,
+          Math.max(0.36, _tmpVecC.y + 0.04),
+          _tmpVecC.z + fwdZ * 0.08
+        );
+      } else {
+        _tmpVecC.copy(_tmpVecA).add(_tmpVecB).multiplyScalar(0.5);
+        this.ballPos.set(
+          _tmpVecC.x + fwdX * 0.07,
+          Math.max(0.36, _tmpVecC.y),
+          _tmpVecC.z + fwdZ * 0.07
+        );
+      }
+      this.ballVel.set(gk.vx, 0, gk.vz);
+      this.ballGroup.position.copy(this.ballPos);
+    }
+  }
+
+  private finishPostGoalRestart() {
+    const teammate = this.postGoalTeammate;
+    const concedingTeam = this.postGoalConcedingTeam;
+    const mode = this.config.mode;
+
+    this.postGoalPhase = 'inactive';
+    this.postGoalTimer = 0;
+    this.postGoalGK = null;
+    this.postGoalTeammate = null;
+    this.postGoalScorer = null;
+    this.postGoalFirstTouchDone = false;
+    this.postGoalBallInHands = false;
+    this.postGoalThrowReleased = false;
+    this.postGoalStageLabel = '';
+    this.postGoalWhistleBlown = false;
+    this.celebrationGlobalTimer = 0;
+    this.setPieceCooldown = 0.7;
+
+    this.players.forEach((p) => {
+      p.emotion = 'normal';
+      p.celebrationTimer = 0;
+    });
+
+    if (mode === 'gk_challenge' || (mode === 'practice' && this.practiceDrill === 'Goalkeeper Saves')) {
+      this.ballOwner = null;
+      this.ballVel.set(0, 0, 0);
+      this.ballPos.set(-PITCH_WIDTH / 2 + 18 + Math.random() * 6, 0.36, (Math.random() - 0.5) * 14);
+      this.gkAutoShotTimer = 1.6;
+      this.setCommentary('NEXT STRIKE INCOMING! GET READY TO DIVE SAVE!', 2.4);
+      return;
+    }
+
+    if (
+      mode === 'penalty_shootout' ||
+      mode === 'free_kick' ||
+      (mode === 'practice' && (this.practiceDrill === 'Penalties' || this.practiceDrill === 'Free Kicks'))
+    ) {
+      const shooter = this.getControlledPlayer();
+      const target = this.getPostGoalThrowTarget();
+      this.ballPos.set(target.x, 0.36, target.z);
+      this.ballVel.set(0, 0, 0);
+      this.ballOwner = null;
+      if (shooter) {
+        shooter.x = target.x - 2.3;
+        shooter.z = target.z - 0.5;
+        shooter.facingAngle = Math.PI / 2;
+      }
+      this.setCommentary('BALL SPOTTED · READY FOR NEXT STRIKE!', 2.2);
+      return;
+    }
+
+    if (teammate) {
+      this.ballOwner = teammate;
+      this.lastTouchTeam = concedingTeam;
+      if (teammate.teamSide === 'home' && !this.isOnlineGuest() && !this.manualGKActive) {
+        const idx = this.players.indexOf(teammate);
+        if (idx >= 0) this.controlledIdx = idx;
+      } else if (teammate.teamSide === 'away' && !this.isOnlineGuest()) {
+        // AI conceding team immediately plays a crisp realistic kickoff pass to an adjacent teammate
+        const supportMate = this.players
+          .filter((pl) => pl.teamSide === 'away' && pl !== teammate && pl.role !== 'GK')
+          .sort(
+            (a, b) =>
+              Math.hypot(a.x - teammate.x, a.z - teammate.z) -
+              Math.hypot(b.x - teammate.x, b.z - teammate.z)
+          )[0];
+        if (supportMate) {
+          const dx = supportMate.x - teammate.x;
+          const dz = supportMate.z - teammate.z;
+          const dist = Math.max(1, Math.hypot(dx, dz));
+          teammate.facingAngle = Math.atan2(dx, dz);
+          teammate.kickTimer = 0.35;
+          this.ballOwner = null;
+          this.passTargetPlayer = supportMate;
+          this.passAssistTimer = 0.85;
+          this.ballVel.set((dx / dist) * 20, 0.3, (dz / dist) * 20);
+          SoundEngine.playPass();
+        }
+      }
+    }
+
+    this.setCommentary('⚽ MATCH RESTARTED · PLAY ON!', 2.4);
   }
 
   private launchGoalConfettiFX(scoringTeam: 'home' | 'away') {
@@ -2797,6 +3378,7 @@ export class FootballEngine3D {
       this.autoSwitchCooldown <= 0 &&
       this.activeSetPiece === 'none' &&
       this.celebrationGlobalTimer <= 0 &&
+      this.postGoalPhase === 'inactive' &&
       !this.manualGKActive &&
       this.chargingAction === 'none'
     ) {
@@ -2837,18 +3419,32 @@ export class FootballEngine3D {
       }
     }
 
-    // 2. Handle Celebration Timer
+    // 2. Handle Celebration Timer & Realistic Goalkeeper Touch System (Zero Teleport!)
     if (this.celebrationGlobalTimer > 0) {
-      this.celebrationGlobalTimer -= dt;
-      if (this.celebrationGlobalTimer <= 0) {
+      this.celebrationGlobalTimer = Math.max(0, this.celebrationGlobalTimer - dt);
+      if (this.celebrationGlobalTimer <= 0 && this.postGoalPhase === 'inactive') {
         this.setupModePositions();
       }
+    }
+
+    if (this.postGoalPhase !== 'inactive' && !this.isOnlineGuest()) {
+      this.updatePostGoalGKSequence(dt);
+      this.updateBallPhysics(dt);
+      if (this.isOnlineMatch() && this.isOnlineHost() && this.config.onlineConfig?.roomCode) {
+        this.netSyncTimer += dt;
+        if (this.netSyncTimer >= 0.033) {
+          this.netSyncTimer = 0;
+          this.broadcastAuthoritativeState();
+        }
+      }
+      return;
     }
 
     // 3. Goalkeeper Challenge Auto-Shooter
     if (
       (this.config.mode === 'gk_challenge' || (this.config.mode === 'practice' && this.practiceDrill === 'Goalkeeper Saves')) &&
-      this.celebrationGlobalTimer <= 0
+      this.celebrationGlobalTimer <= 0 &&
+      this.postGoalPhase === 'inactive'
     ) {
       if (this.gkAutoShotTimer > 0) {
         this.gkAutoShotTimer -= dt;
@@ -2874,7 +3470,7 @@ export class FootballEngine3D {
     const controlled = this.getControlledPlayer();
     const kb = this.config.keyBindings;
 
-    if (controlled && this.celebrationGlobalTimer <= 0) {
+    if (controlled && this.celebrationGlobalTimer <= 0 && this.postGoalPhase === 'inactive') {
       let moveX = 0;
       let moveZ = 0;
 
@@ -3216,7 +3812,7 @@ export class FootballEngine3D {
         }
 
         const saveRadius = isOnlineChallenge ? 2.02 : 1.85;
-        if (distBall < saveRadius && this.celebrationGlobalTimer <= 0) {
+        if (distBall < saveRadius && this.celebrationGlobalTimer <= 0 && this.postGoalPhase === 'inactive') {
           // Keeper parry or catch!
           this.ballOwner = null;
           this.lastTouchTeam = p.teamSide;
@@ -3510,6 +4106,80 @@ export class FootballEngine3D {
   }
 
   private updateBallPhysics(dt: number) {
+    // Post-Goal Goalkeeper Touch System Ball Physics (Strictly GK First Touch -> Carry -> Throw -> Teammate Restart!)
+    if (this.postGoalPhase !== 'inactive') {
+      if (this.postGoalBallInHands) {
+        // Ball is physically locked inside the conceding goalkeeper's gloved hands (updated in updatePostGoalGKSequence)
+        this.ballGroup.position.copy(this.ballPos);
+        (this.ballTrail.material as THREE.LineBasicMaterial).opacity = 0.0;
+        return;
+      }
+
+      if (this.postGoalPhase === 'teammate_restart' && this.postGoalTeammate) {
+        const dirX = Math.sin(this.postGoalTeammate.facingAngle);
+        const dirZ = Math.cos(this.postGoalTeammate.facingAngle);
+        this.ballPos.x = THREE.MathUtils.lerp(this.ballPos.x, this.postGoalTeammate.x + dirX * 0.65, dt * 16);
+        this.ballPos.z = THREE.MathUtils.lerp(this.ballPos.z, this.postGoalTeammate.z + dirZ * 0.65, dt * 16);
+        this.ballPos.y = 0.36;
+        this.ballVel.set(0, 0, 0);
+        this.ballGroup.position.copy(this.ballPos);
+        (this.ballTrail.material as THREE.LineBasicMaterial).opacity = 0.0;
+        return;
+      }
+
+      // Free-flight / net-settling ball physics during post-goal GK sequence
+      this.ballPos.x += this.ballVel.x * dt;
+      this.ballPos.y += this.ballVel.y * dt;
+      this.ballPos.z += this.ballVel.z * dt;
+
+      if (this.ballPos.y > 0.36) {
+        this.ballVel.y -= 19.6 * dt;
+      } else {
+        this.ballPos.y = 0.36;
+        if (this.ballVel.y < -1.8) {
+          this.ballVel.y = -this.ballVel.y * 0.48;
+          SoundEngine.playPass();
+        } else {
+          this.ballVel.y = 0;
+        }
+        const turfFriction = this.postGoalPhase === 'ball_in_flight' ? 0.55 : 0.08;
+        this.ballVel.x *= Math.pow(turfFriction, dt);
+        this.ballVel.z *= Math.pow(turfFriction, dt);
+      }
+
+      // Before the conceding goalkeeper picks up the ball, keep it naturally contained INSIDE the goal net!
+      if (this.postGoalPhase === 'celebrate_and_approach' || this.postGoalPhase === 'bend_and_pickup') {
+        const goalSign = this.postGoalScoringTeam === 'home' ? 1 : -1;
+        const halfW = PITCH_WIDTH / 2;
+        const minNetX = halfW + 0.55;
+        const maxNetX = halfW + GOAL_DEPTH - 0.38;
+        const absX = Math.abs(this.ballPos.x);
+        if (absX > maxNetX) {
+          this.ballPos.x = goalSign * maxNetX;
+          this.ballVel.x = -this.ballVel.x * 0.25;
+        } else if (absX < minNetX) {
+          this.ballPos.x = goalSign * minNetX;
+          this.ballVel.x = Math.abs(this.ballVel.x) * goalSign * 0.25;
+        }
+        const maxNetZ = GOAL_WIDTH / 2 - 0.45;
+        if (Math.abs(this.ballPos.z) > maxNetZ) {
+          this.ballPos.z = Math.sign(this.ballPos.z) * maxNetZ;
+          this.ballVel.z = -this.ballVel.z * 0.3;
+        }
+      }
+
+      this.ballGroup.position.copy(this.ballPos);
+      const spd = Math.hypot(this.ballVel.x, this.ballVel.z);
+      this.ballMesh.rotation.x += this.ballVel.z * dt * 1.4;
+      this.ballMesh.rotation.z -= this.ballVel.x * dt * 1.4;
+      this.trailPositions.pop();
+      this.trailPositions.unshift(this.ballPos.clone());
+      this.ballTrail.geometry.setFromPoints(this.trailPositions);
+      (this.ballTrail.material as THREE.LineBasicMaterial).opacity =
+        this.postGoalPhase === 'ball_in_flight' && (spd > 8 || this.ballPos.y > 1.0) ? 0.5 : 0.0;
+      return;
+    }
+
     if (this.activeSetPiece !== 'none' && this.celebrationGlobalTimer <= 0) {
       const taker = this.players[this.setPieceTakerIdx] || this.ballOwner;
       if (this.activeSetPiece === 'throw_in' && taker) {
@@ -3589,8 +4259,8 @@ export class FootballEngine3D {
         this.ballVel.z *= Math.pow(friction, dt);
       }
 
-      // Check Player Ball Pickup / Interception
-      if (this.celebrationGlobalTimer <= 0) {
+      // Check Player Ball Pickup / Interception (Disabled during goal celebration & GK touch sequence)
+      if (this.celebrationGlobalTimer <= 0 && this.postGoalPhase === 'inactive') {
         for (let i = 0; i < this.players.length; i++) {
           const p = this.players[i];
           if (p.role === 'GK' || p.kickTimer > 0.15) continue;
@@ -3623,7 +4293,11 @@ export class FootballEngine3D {
     const halfW = PITCH_WIDTH / 2;
     const halfD = PITCH_DEPTH / 2;
 
-    if (Math.abs(this.ballPos.x) >= halfW - 0.25 && this.celebrationGlobalTimer <= 0) {
+    if (
+      Math.abs(this.ballPos.x) >= halfW - 0.25 &&
+      this.celebrationGlobalTimer <= 0 &&
+      this.postGoalPhase === 'inactive'
+    ) {
       const inGoalWidth = Math.abs(this.ballPos.z) < GOAL_WIDTH / 2 - 0.15;
       const underCrossbar = this.ballPos.y < GOAL_HEIGHT - 0.12;
 
@@ -3636,6 +4310,7 @@ export class FootballEngine3D {
         this.ballVel.z = (Math.random() - 0.5) * 10;
         SoundEngine.playPostHit();
         SoundEngine.playCrowdReaction('ooh');
+        this.crowdExcitement = Math.max(this.crowdExcitement, 0.75);
         this.setCommentary('OFF THE WOODWORK! SO CLOSE!');
       } else if (inGoalWidth && underCrossbar) {
         // GOAL SCORED!
@@ -3663,7 +4338,11 @@ export class FootballEngine3D {
       }
     }
 
-    if (Math.abs(this.ballPos.z) >= halfD - 0.18 && this.celebrationGlobalTimer <= 0) {
+    if (
+      Math.abs(this.ballPos.z) >= halfD - 0.18 &&
+      this.celebrationGlobalTimer <= 0 &&
+      this.postGoalPhase === 'inactive'
+    ) {
       if (
         this.isMatchWithOfficialRules() &&
         this.activeSetPiece === 'none' &&
@@ -3715,6 +4394,143 @@ export class FootballEngine3D {
       p.rightForearm.rotation.x = -0.4;
       p.leftLeg.rotation.x = -0.15;
       p.rightLeg.rotation.x = 0.15;
+      return;
+    }
+
+    // 0B. Realistic Goalkeeper Touch System Animations (Bend & Pick Up, Carry Walk, Overarm Throw!)
+    if (this.postGoalPhase !== 'inactive' && p === this.postGoalGK) {
+      if (this.postGoalPhase === 'bend_and_pickup') {
+        const progress = Math.min(1, this.postGoalTimer / 1.05);
+        const bendDown = smoothstep01(0, 0.44, progress);
+        const standUp = smoothstep01(0.46, 1.0, progress);
+        const bendFactor = bendDown * (1 - standUp);
+
+        // Smooth waist bend & knee flexion reaching both gloved hands to touch & lift the ball
+        p.torso.position.y = 1.12 - bendFactor * 0.34;
+        p.torso.rotation.x = bendFactor * 0.94 + standUp * 0.08;
+        p.headGroup.rotation.x = bendFactor * 0.38;
+
+        // Athletic staggered stance with bent knees
+        p.leftLeg.rotation.x = -0.42 * bendFactor;
+        p.rightLeg.rotation.x = -0.18 * bendFactor;
+        p.leftKnee.rotation.x = 0.78 * bendFactor + 0.1;
+        p.rightKnee.rotation.x = 0.52 * bendFactor + 0.1;
+
+        // Gloved hands reach smoothly down around the ball, then lift to chest cradle!
+        const armReachX = THREE.MathUtils.lerp(-0.84, -0.45, standUp) * Math.max(bendDown, standUp);
+        const forearmX = THREE.MathUtils.lerp(-0.24, -1.24, standUp) * Math.max(bendDown, standUp);
+        const armInwardZ = THREE.MathUtils.lerp(0.18, 0.17, standUp) * Math.max(bendDown, standUp);
+
+        p.leftArm.rotation.x = armReachX;
+        p.rightArm.rotation.x = armReachX;
+        p.leftArm.rotation.z = armInwardZ;
+        p.rightArm.rotation.z = -armInwardZ;
+        p.leftForearm.rotation.x = forearmX;
+        p.rightForearm.rotation.x = forearmX;
+        return;
+      }
+
+      if (this.postGoalPhase === 'carry_to_center') {
+        // Natural Human Walking Gait while securely cradling the football in both gloved hands!
+        const walkSpeed = Math.hypot(p.vx, p.vz);
+        p.animPhase += dt * Math.max(4.2, walkSpeed * 1.38);
+        const stride = Math.sin(p.animPhase);
+        const cosStride = Math.cos(p.animPhase);
+        const gaitAmp = Math.min(1, walkSpeed / 4.2);
+
+        p.leftLeg.rotation.x = stride * 0.56 * gaitAmp;
+        p.rightLeg.rotation.x = -stride * 0.56 * gaitAmp;
+        p.leftKnee.rotation.x = Math.max(0.08, Math.sin(p.animPhase - 0.8) * 0.72 * gaitAmp + 0.18);
+        p.rightKnee.rotation.x = Math.max(0.08, Math.sin(p.animPhase + Math.PI - 0.8) * 0.72 * gaitAmp + 0.18);
+
+        // Subtle realistic walking bob & upper body carry posture
+        p.torso.position.y = 1.12 + Math.abs(cosStride) * 0.042 * gaitAmp;
+        p.torso.rotation.x = 0.08;
+        p.torso.rotation.y = stride * 0.055 * gaitAmp;
+
+        // Both arms hold the ball comfortably in front of chest/midriff with gentle step sway
+        const carryBob = Math.sin(p.animPhase * 2) * 0.04;
+        p.leftArm.rotation.x = -0.45 + carryBob;
+        p.rightArm.rotation.x = -0.45 + carryBob;
+        p.leftArm.rotation.z = 0.17;
+        p.rightArm.rotation.z = -0.17;
+        p.leftForearm.rotation.x = -1.24;
+        p.rightForearm.rotation.x = -1.24;
+        return;
+      }
+
+      if (this.postGoalPhase === 'throw_to_teammate') {
+        // Realistic Overarm Goalkeeper Throw / Distribution Pass to Teammate
+        const progress = Math.min(1, this.postGoalTimer / 0.85);
+        const windup = smoothstep01(0, 0.48, progress);
+        const follow = smoothstep01(0.48, 1.0, progress);
+
+        p.torso.position.y = 1.11 - 0.05 * Math.sin(progress * Math.PI);
+        p.torso.rotation.y = -0.46 * windup + 0.78 * follow;
+        p.torso.rotation.x = -0.14 * windup + 0.34 * follow;
+
+        // Planted athletic throwing footwork
+        p.leftLeg.rotation.x = -0.38 * windup - 0.08 * follow;
+        p.rightLeg.rotation.x = 0.28 * windup - 0.15 * follow;
+        p.leftKnee.rotation.x = 0.28 * windup + 0.1;
+        p.rightKnee.rotation.x = 0.22 * windup + 0.1;
+
+        // Right arm raises overhead & whips smoothly forward; left arm guides aim & balances
+        p.rightArm.rotation.x = -0.45 - 2.05 * windup + 2.18 * follow;
+        p.rightArm.rotation.z = -0.17 + 0.38 * windup - 0.26 * follow;
+        p.rightForearm.rotation.x = -1.24 + 0.72 * windup + 0.24 * follow;
+
+        p.leftArm.rotation.x = -0.45 - 0.72 * windup + 0.92 * follow;
+        p.leftArm.rotation.z = 0.17 - 0.32 * windup;
+        p.leftForearm.rotation.x = -1.24 + 0.88 * windup;
+        return;
+      }
+    }
+
+    // 0C. Center Teammate Calling / Waiting for Goalkeeper's Restart Pass
+    if (
+      this.postGoalPhase !== 'inactive' &&
+      p === this.postGoalTeammate &&
+      Math.hypot(p.vx, p.vz) < 0.6 &&
+      (this.postGoalPhase === 'carry_to_center' || this.postGoalPhase === 'throw_to_teammate')
+    ) {
+      p.animPhase += dt * 4.5;
+      p.torso.position.y = 1.12 + Math.sin(p.animPhase) * 0.02;
+      p.leftArm.rotation.x = -0.85;
+      p.rightArm.rotation.x = -1.55 + Math.sin(p.animPhase * 2.2) * 0.25;
+      p.leftArm.rotation.z = -0.25;
+      p.rightArm.rotation.z = 0.28;
+      p.leftForearm.rotation.x = -0.55;
+      p.rightForearm.rotation.x = -0.45;
+      p.leftLeg.rotation.x = -0.08;
+      p.rightLeg.rotation.x = 0.08;
+      p.leftKnee.rotation.x = 0.16;
+      p.rightKnee.rotation.x = 0.16;
+      return;
+    }
+
+    // 0D. Scoring Team Teammates Celebrating with Raised Arms
+    if (
+      this.postGoalPhase !== 'inactive' &&
+      this.celebrationGlobalTimer > 0 &&
+      p.teamSide === this.postGoalScoringTeam &&
+      p !== this.postGoalScorer &&
+      p.role !== 'GK'
+    ) {
+      const speed = Math.hypot(p.vx, p.vz);
+      p.animPhase += dt * Math.max(5.5, speed * 1.45);
+      const stride = Math.sin(p.animPhase);
+      p.leftLeg.rotation.x = stride * 0.62;
+      p.rightLeg.rotation.x = -stride * 0.62;
+      p.leftKnee.rotation.x = Math.max(0.08, Math.sin(p.animPhase - 0.8) * 0.85 + 0.25);
+      p.rightKnee.rotation.x = Math.max(0.08, Math.sin(p.animPhase + Math.PI - 0.8) * 0.85 + 0.25);
+      p.leftArm.rotation.x = -2.35 + Math.sin(p.animPhase * 1.5) * 0.22;
+      p.rightArm.rotation.x = -2.35 - Math.sin(p.animPhase * 1.5) * 0.22;
+      p.leftArm.rotation.z = -0.35;
+      p.rightArm.rotation.z = 0.35;
+      p.leftForearm.rotation.x = -0.3;
+      p.rightForearm.rotation.x = -0.3;
+      p.torso.position.y = 1.12 + Math.abs(Math.cos(p.animPhase)) * 0.08;
       return;
     }
 
@@ -3889,12 +4705,15 @@ export class FootballEngine3D {
         this.ballPos.z + Math.sin(orbitAngle) * 16
       );
       targetLookAt.set(this.ballPos.x, 1.0, this.ballPos.z);
-    } else if (this.celebrationGlobalTimer > 0) {
+    } else if (
+      this.celebrationGlobalTimer > 0 &&
+      (this.postGoalPhase === 'inactive' || this.postGoalPhase === 'celebrate_and_approach')
+    ) {
       const celebratingPlayer = this.players.find((pl) => pl.celebrationTimer > 0) || controlled;
       if (celebratingPlayer) {
         const sig = celebratingPlayer.signatureCelebration;
         const style = sig?.cameraStyle || 'hero_low_angle';
-        const progress = (3.8 - celebratingPlayer.celebrationTimer) * 1.5;
+        const progress = (2.6 - celebratingPlayer.celebrationTimer) * 1.5;
 
         if (style === 'hero_low_angle') {
           targetCamPos.set(celebratingPlayer.x + 3.8, 1.45, celebratingPlayer.z + 4.2);
@@ -3916,6 +4735,31 @@ export class FootballEngine3D {
           targetCamPos.set(celebratingPlayer.x + 3.4, 1.65, celebratingPlayer.z + 2.6);
           targetLookAt.set(celebratingPlayer.x, 1.4, celebratingPlayer.z);
         }
+      }
+    } else if (this.postGoalPhase !== 'inactive' && this.postGoalGK) {
+      // Smooth TV Broadcast Goalkeeper Touch Tracking Camera
+      const gk = this.postGoalGK;
+      const goalSign = this.postGoalScoringTeam === 'home' ? 1 : -1;
+      if (this.postGoalPhase === 'celebrate_and_approach' || this.postGoalPhase === 'bend_and_pickup') {
+        // Close-up broadcast angle looking into the goal as GK physically collects the ball with his gloves
+        targetCamPos.set(gk.x - goalSign * 7.2, 3.1, gk.z + 6.4);
+        targetLookAt.set(
+          (gk.x + this.ballPos.x) * 0.5,
+          1.05,
+          (gk.z + this.ballPos.z) * 0.5
+        );
+      } else if (this.postGoalPhase === 'carry_to_center') {
+        // Smooth tracking dolly alongside goalkeeper walking toward the center circle
+        targetCamPos.set(gk.x - goalSign * 8.5, 4.6, gk.z + 11.5);
+        targetLookAt.set(gk.x - goalSign * 2.5, 1.25, gk.z);
+      } else if (this.postGoalPhase === 'throw_to_teammate') {
+        // Wide dynamic angle showing GK throw + center teammate target
+        targetCamPos.set(gk.x * 0.65, 8.8, 17.5);
+        targetLookAt.set(gk.x * 0.45, 1.4, 0);
+      } else {
+        // Track ball flying to teammate & smooth transition back into Broadcast kickoff view
+        targetCamPos.set(this.ballPos.x * 0.65, 18.5, 29.0 + this.ballPos.z * 0.35);
+        targetLookAt.set(this.ballPos.x * 0.78, 0.9, this.ballPos.z * 0.45);
       }
     } else if (
       this.config.mode === 'penalty_shootout' ||
@@ -3975,8 +4819,10 @@ export class FootballEngine3D {
       targetLookAt.set(this.ballPos.x * 0.85, 0.5, this.ballPos.z * 0.55);
     }
 
-    this.camera.position.lerp(targetCamPos, dt * 6.5);
-    this.camera.lookAt(targetLookAt);
+    const camAlpha = 1 - Math.exp(-(this.postGoalPhase !== 'inactive' ? 4.8 : 6.5) * dt);
+    this.camera.position.lerp(targetCamPos, camAlpha);
+    this.currentCamLookAt.lerp(targetLookAt, 1 - Math.exp(-7.5 * dt));
+    this.camera.lookAt(this.currentCamLookAt);
 
     // Update 3D Aim Reticle & Curve Trajectory Preview
     if (controlled) {
@@ -4081,7 +4927,7 @@ export class FootballEngine3D {
     }
 
     // Animate Goal Confetti
-    if (this.celebrationGlobalTimer > 0) {
+    if (this.celebrationGlobalTimer > 0 || this.postGoalPhase === 'celebrate_and_approach') {
       const pos = this.stadiumObjs.confettiSystem.geometry.getAttribute('position') as THREE.BufferAttribute;
       for (let i = 0; i < pos.count; i++) {
         const vx = this.stadiumObjs.confettiVelocities[i * 3];
@@ -4097,6 +4943,27 @@ export class FootballEngine3D {
       }
       pos.needsUpdate = true;
     }
+
+    // Dynamic 3D Stadium Crowd Reactions (Jumping waves on goals, applause on restart, ambient sway!)
+    this.crowdWaveTime += dt;
+    const targetBaseline = this.postGoalPhase !== 'inactive' ? 0.45 : 0.14;
+    this.crowdExcitement = THREE.MathUtils.damp(this.crowdExcitement, targetBaseline, 0.55, dt);
+    const crowdCount = this.stadiumObjs.crowdCount;
+    const basePos = this.stadiumObjs.crowdBasePositions;
+    const waveSpeed = 2.6 + this.crowdExcitement * 7.2;
+    const jumpAmp = 0.08 + this.crowdExcitement * 0.62;
+    for (let i = 0; i < crowdCount; i++) {
+      const fx = basePos[i * 3];
+      const fy = basePos[i * 3 + 1];
+      const fz = basePos[i * 3 + 2];
+      const wave = Math.sin(this.crowdWaveTime * waveSpeed + fx * 0.11 + fz * 0.09 + (i % 19) * 0.45);
+      const lift = Math.max(0, wave) * jumpAmp;
+      _tmpDummy.position.set(fx, fy + lift, fz);
+      _tmpDummy.rotation.set(0, 0, wave * 0.08 * this.crowdExcitement);
+      _tmpDummy.updateMatrix();
+      this.stadiumObjs.crowdMesh.setMatrixAt(i, _tmpDummy.matrix);
+    }
+    this.stadiumObjs.crowdMesh.instanceMatrix.needsUpdate = true;
 
     // Goal Net Ripple Animation
     if (this.netRippleTimer > 0) {
@@ -4134,7 +5001,7 @@ export class FootballEngine3D {
           }
         }
       } else {
-        if (this.config.mode !== 'practice') {
+        if (this.config.mode !== 'practice' && this.postGoalPhase === 'inactive') {
           this.elapsedRealSeconds += dt;
           if (this.elapsedRealSeconds >= this.matchDurationRealSeconds) {
             this.isMatchOver = true;
@@ -4167,34 +5034,37 @@ export class FootballEngine3D {
 
   private updateBallCarrierHeadLabel() {
     if (!this.ballCarrierOverlayEl) return;
-    if (!this.ballOwner || this.isMatchOver || this.isReplaying) {
+    const carrier =
+      this.postGoalPhase !== 'inactive' && this.postGoalBallInHands && this.postGoalGK
+        ? this.postGoalGK
+        : this.ballOwner;
+    if (!carrier || this.isMatchOver || this.isReplaying) {
       this.ballCarrierOverlayEl.style.display = 'none';
       return;
     }
 
-    const headWorld = new THREE.Vector3(
-      this.ballOwner.x,
-      this.ballOwner.y + 2.35,
-      this.ballOwner.z
-    );
-    headWorld.project(this.camera);
+    _tmpVecC.set(carrier.x, carrier.y + 2.35, carrier.z);
+    _tmpVecC.project(this.camera);
 
-    if (headWorld.z > 1 || headWorld.z < -1) {
+    if (_tmpVecC.z > 1 || _tmpVecC.z < -1) {
       this.ballCarrierOverlayEl.style.display = 'none';
       return;
     }
 
     const w = this.config.container.clientWidth;
     const h = this.config.container.clientHeight;
-    const screenX = (headWorld.x * 0.5 + 0.5) * w;
-    const screenY = (-headWorld.y * 0.5 + 0.5) * h;
+    const screenX = (_tmpVecC.x * 0.5 + 0.5) * w;
+    const screenY = (-_tmpVecC.y * 0.5 + 0.5) * h;
 
     this.ballCarrierOverlayEl.style.display = 'block';
     this.ballCarrierOverlayEl.style.left = `${screenX}px`;
     this.ballCarrierOverlayEl.style.top = `${screenY}px`;
     this.ballCarrierOverlayEl.style.borderColor =
-      this.ballOwner.teamSide === 'home' ? '#10B981' : '#38BDF8';
-    this.ballCarrierOverlayEl.textContent = this.ballOwner.data.name;
+      carrier.teamSide === 'home' ? '#10B981' : '#38BDF8';
+    this.ballCarrierOverlayEl.textContent =
+      this.postGoalPhase !== 'inactive' && carrier === this.postGoalGK
+        ? `🧤 ${carrier.data.name}`
+        : carrier.data.name;
   }
 
   private emitHUD() {
@@ -4258,6 +5128,8 @@ export class FootballEngine3D {
       activeAdvantage: this.advantageTimer > 0,
       smartAITactic: this.smartAITactic,
       freeKickCurve: this.customFreeKickCurve,
+      postGoalStage: this.postGoalPhase !== 'inactive' ? this.postGoalStageLabel : '',
+      postGoalGKName: this.postGoalGK?.data.name || '',
     });
   }
 
